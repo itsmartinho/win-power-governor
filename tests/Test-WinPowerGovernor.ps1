@@ -38,4 +38,27 @@ Assert-True ($null -eq $mismatch) 'Inspect rejects mismatched creation time (PID
 $rc = [WorkerScheduling]::Change($PID, $me.Born + 1000, $false, [uint64]$me.Priority, [uint64]0x4000)
 Assert-True ($rc -eq 1) "Change() with stale creation timestamp returns 1 (got $rc)"
 
+# 5. Read-only validation guards (invalid priority class, out-of-range masks, invalid thermal policy args)
+$rcBadPrio = [WorkerScheduling]::Change($PID, $me.Born, $false, [uint64]$me.Priority, [uint64]0)
+Assert-True ($rcBadPrio -eq 2) "Change() rejects invalid priority class 0 with 2 (got $rcBadPrio)"
+
+$rcZeroAff = [WorkerScheduling]::SetAffinity($PID, $me.Born, $me.Affinity, [uint64]0)
+Assert-True ($rcZeroAff -eq 2) "SetAffinity() rejects zero mask with 2 (got $rcZeroAff)"
+
+$invalidMask = [uint64](-bnot $me.SystemMask)
+if ($invalidMask -ne 0) {
+    $rcOobAff = [WorkerScheduling]::SetAffinity($PID, $me.Born, $me.Affinity, $invalidMask)
+    Assert-True ($rcOobAff -eq 2) "SetAffinity() rejects out-of-range mask with 2 (got $rcOobAff)"
+    $rcOobSet = [WorkerScheduling]::Change($PID, $me.Born, $true, $me.CpuSet, $invalidMask)
+    Assert-True ($rcOobSet -eq 2) "Change() rejects out-of-range CPU Set mask with 2 (got $rcOobSet)"
+}
+
+$threwState = $false
+try { [WinPowerPlan]::ApplyThermalStep($activeScheme, 0, 0, 101) } catch [System.ArgumentOutOfRangeException] { $threwState = $true }
+Assert-True $threwState 'ApplyThermalStep rejects maxStatePct > 100 before writing'
+
+$threwBoost = $false
+try { [WinPowerPlan]::ApplyThermalStep($activeScheme, 0, 7, 100) } catch [System.ArgumentOutOfRangeException] { $threwBoost = $true }
+Assert-True $threwBoost 'ApplyThermalStep rejects boostMode > 6 before writing'
+
 Write-Host "PASS: All win-power-governor read-only P/Invoke tests passed (cores=$($cores.Length), activeScheme=$activeScheme)"

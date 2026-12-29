@@ -31,8 +31,9 @@ public static class WinPowerPlan {
     }
 
     public static Guid GetActiveSchemeGuid() {
-        IntPtr plan;
+        IntPtr plan = IntPtr.Zero;
         Check(PowerGetActiveScheme(IntPtr.Zero, out plan));
+        if (plan == IntPtr.Zero) throw new InvalidOperationException("PowerGetActiveScheme returned a null pointer.");
         try { return (Guid)Marshal.PtrToStructure(plan, typeof(Guid)); }
         finally { LocalFree(plan); }
     }
@@ -65,6 +66,7 @@ public static class WinPowerPlan {
     /// </summary>
     public static void ApplyThermalStep(Guid scheme, uint maxFreqMhz, uint boostMode, uint maxStatePct) {
         if (maxStatePct > 100) throw new ArgumentOutOfRangeException("maxStatePct");
+        if (boostMode > 6) throw new ArgumentOutOfRangeException("boostMode");
         Write(scheme, SettingMaxFreqMhz, maxFreqMhz, false);
         Write(scheme, SettingMaxState, maxStatePct, false);
         Write(scheme, SettingBoostMode, boostMode, false);

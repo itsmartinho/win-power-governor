@@ -64,11 +64,12 @@ public static class WorkerScheduling {
     }
 
     static bool SameUser(SafeProcessHandle h) {
+        if (userId == null) return false;
         SafeAccessTokenHandle token;
         if (!OpenProcessToken(h, 8, out token)) return false;
         using (token)
         using (var user = new WindowsIdentity(token.DangerousGetHandle())) {
-            return user.User == userId;
+            return userId.Equals(user.User);
         }
     }
 
@@ -77,14 +78,29 @@ public static class WorkerScheduling {
         return GetProcessTimes(h, out start, out end, out kernel, out user) ? start : 0;
     }
 
-    static ulong Mask(SafeProcessHandle h) {
+    static bool TryGetMask(SafeProcessHandle h, out ulong mask) {
         GroupMask result;
         ushort count;
         if (!GetProcessDefaultCpuSetMasks(h, out result, 1, out count) ||
             (count > 0 && result.Group != 0)) {
-            throw new InvalidOperationException("Unsupported processor group for CPU Set mask.");
+            mask = 0;
+            return false;
         }
-        return count == 0 ? 0 : result.Mask;
+        mask = count == 0 ? 0 : result.Mask;
+        return true;
+    }
+
+    static bool IsValidPriorityClass(ulong value) {
+        return value == 0x00000040 || // IDLE_PRIORITY_CLASS
+               value == 0x00004000 || // BELOW_NORMAL_PRIORITY_CLASS
+               value == 0x00000020 || // NORMAL_PRIORITY_CLASS
+               value == 0x00008000 || // ABOVE_NORMAL_PRIORITY_CLASS
+               value == 0x00000080 || // HIGH_PRIORITY_CLASS
+               value == 0x00000100;   // REALTIME_PRIORITY_CLASS
+    }
+
+    static bool IsLimitingPriorityClass(ulong value) {
+        return value == 0x00004000 || value == 0x00000040; // BELOW_NORMAL or IDLE
     }
 
     public sealed class Settings {
@@ -104,16 +120,17 @@ public static class WorkerScheduling {
         using (var h = OpenProcess(0x1000, false, id)) {
             if (h.IsInvalid) return null;
             long born = Identity(h);
-            ulong current, system;
+            ulong current, system, cpuSet;
             if (born == 0 || (expectedFileTime != 0 && born / 10 != expectedFileTime / 10) ||
-                !SameUser(h) || !GetProcessAffinityMask(h, out current, out system)) {
+                !SameUser(h) || !GetProcessAffinityMask(h, out current, out system) ||
+                !TryGetMask(h, out cpuSet)) {
                 return null;
             }
             return new Settings {
                 Id = id,
                 Born = born,
                 Priority = GetPriorityClass(h),
-                CpuSet = Mask(h),
+                CpuSet = cpuSet,
                 Affinity = current,
                 SystemMask = system
             };
@@ -122,16 +139,17 @@ public static class WorkerScheduling {
 
     /// <summary>
     /// Updates inheritable process affinity only if PID lifetime, user SID, prior mask, and foreground checks hold.
-    /// Returns: 0 = applied, 1 = skipped (PID reuse / manual override / foreground), 2 = unavailable.
+    /// Returns: 0 = applied, 1 = skipped (PID reuse / manual override / foreground), 2 = unavailable / invalid mask.
     /// </summary>
     public static int SetAffinity(int id, long born, ulong before, ulong after) {
         using (var h = OpenProcess(0x1000 | 0x0200, false, id)) {
             if (h.IsInvalid) return 2;
             if (Identity(h) != born || !SameUser(h)) return 1;
-            ulong current, system;
-            if (!GetProcessAffinityMask(h, out current, out system)) return 2;
+            ulong current, system, cpuSet;
+            if (!GetProcessAffinityMask(h, out current, out system) || !TryGetMask(h, out cpuSet)) return 2;
+            if (after == 0 || (after & ~system) != 0) return 2;
             if (current != before) return 1;
-            if (after != system && (current != system || Mask(h) != 0 || id == Foreground())) return 1;
+            if (after != system && (current != system || cpuSet != 0 || id == Foreground())) return 1;
             return SetProcessAffinityMask(h, after) &&
                 GetProcessAffinityMask(h, out current, out system) && current == after ? 0 : 2;
         }
@@ -139,22 +157,27 @@ public static class WorkerScheduling {
 
     /// <summary>
     /// Updates either CPU Set mask (useCpuSet = true) or Priority Class (useCpuSet = false) on one verified handle.
-    /// Returns: 0 = applied, 1 = skipped (PID reuse / manual override / foreground), 2 = unavailable.
+    /// Returns: 0 = applied, 1 = skipped (PID reuse / manual override / foreground), 2 = unavailable / invalid value.
     /// </summary>
     public static int Change(int id, long born, bool useCpuSet, ulong before, ulong after) {
         using (var h = OpenProcess(0x1000 | 0x0200 | 0x2000, false, id)) {
             if (h.IsInvalid) return 2;
-            bool limiting = useCpuSet ? after != 0 : after == 0x4000; // BELOW_NORMAL_PRIORITY_CLASS
+            if (!useCpuSet && !IsValidPriorityClass(after)) return 2;
+            bool limiting = useCpuSet ? after != 0 : IsLimitingPriorityClass(after);
             if (Identity(h) != born || !SameUser(h) || (limiting && id == Foreground())) return 1;
             if (!useCpuSet) {
                 if ((ulong)GetPriorityClass(h) != before) return 1;
                 return SetPriorityClass(h, (int)after) && GetPriorityClass(h) == (int)after ? 0 : 2;
             }
-            if (Mask(h) != before) return 1;
-            ulong current, system;
-            if (after != 0 && (!GetProcessAffinityMask(h, out current, out system) || current != system)) return 1;
+            ulong current, system, currentCpuSet;
+            if (!GetProcessAffinityMask(h, out current, out system) || !TryGetMask(h, out currentCpuSet)) return 2;
+            if (after != 0 && (after & ~system) != 0) return 2;
+            if (currentCpuSet != before) return 1;
+            if (after != 0 && current != system) return 1;
             var masks = after == 0 ? null : new GroupMask[] { new GroupMask { Mask = after } };
-            return SetProcessDefaultCpuSetMasks(h, masks, (ushort)(after == 0 ? 0 : 1)) && Mask(h) == after ? 0 : 2;
+            ulong verifiedCpuSet;
+            return SetProcessDefaultCpuSetMasks(h, masks, (ushort)(after == 0 ? 0 : 1)) &&
+                TryGetMask(h, out verifiedCpuSet) && verifiedCpuSet == after ? 0 : 2;
         }
     }
 }
